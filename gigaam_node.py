@@ -105,9 +105,9 @@ try:
         huggingface_hub.snapshot_download = patched_snapshot
         
         for mod_name, mod in list(sys.modules.items()):
-            if hasattr(mod, 'hf_hub_download'):
+            if isinstance(mod, types.ModuleType) and vars(mod).get('hf_hub_download') is orig_dl:
                 setattr(mod, 'hf_hub_download', patched_dl)
-            if hasattr(mod, 'snapshot_download'):
+            if isinstance(mod, types.ModuleType) and vars(mod).get('snapshot_download') is orig_snapshot:
                 setattr(mod, 'snapshot_download', patched_snapshot)
 except Exception as e:
     print(f"[GigaAM Node] Ошибка перенаправления HF: {e}")
