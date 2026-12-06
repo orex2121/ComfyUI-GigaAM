@@ -1,40 +1,38 @@
-﻿@echo off
-chcp 65001 > nul
+@echo off
 setlocal
-
-set "PYTHON_EXE=%~dp0..\..\..\python_embeded\python.exe"
-
-if not exist "%PYTHON_EXE%" (
-    echo ERROR: Python not found at "%PYTHON_EXE%"
-    goto :error
+chcp 65001 >nul
+set "PY=%~dp0..\..\..\python_embeded\python.exe"
+if not exist "%PY%" (
+    echo Python not found at "%PY%"
+    exit /b 1
 )
+set "LOCK=%TEMP%\gigaam-%RANDOM%-%RANDOM%.txt"
+echo Checking ComfyUI PyTorch packages...
+"%PY%" -c "from importlib.metadata import version; print(*(p+'=='+version(p) for p in ('torch','torchvision','torchaudio')), sep='\n')" > "%LOCK%"
+if errorlevel 1 goto fail
+type "%LOCK%"
+"%PY%" -c "import torch, torchvision, torchaudio; print('CUDA build:', torch.version.cuda)"
+if errorlevel 1 goto fail
 
-echo Installing GigaAM without dependencies...
-"%PYTHON_EXE%" -m pip install "gigaam[longform] @ git+https://github.com/salute-developers/GigaAM.git" --no-deps
-if errorlevel 1 goto :error
-
-echo.
-echo Installing hydra-core...
-"%PYTHON_EXE%" -m pip install hydra-core
-if errorlevel 1 goto :error
-
-echo.
-echo Installing pyannote.audio...
-"%PYTHON_EXE%" -m pip install pyannote.audio
-if errorlevel 1 goto :error
-
-echo.
-echo Checking GigaAM import...
-"%PYTHON_EXE%" -c "import gigaam; print('GigaAM OK:', gigaam.__file__)"
-if errorlevel 1 goto :error
-
-echo.
+echo Installing runtime dependencies with PyTorch versions locked...
+"%PY%" -m pip install --constraint "%LOCK%" "hydra-core==1.3.*" "omegaconf==2.3.*" "numpy==2.*" soundfile sentencepiece tqdm audiotsm onnx onnxruntime "pyannote.audio>=4,<5"
+if errorlevel 1 goto fail
+rem Keep ComfyUI's shared ONNX packages. GigaAM pins older export dependencies.
+"%PY%" -c "from importlib.metadata import version; print('GigaAM',version('gigaam'))" 2>nul
+if errorlevel 1 (
+    "%PY%" -m pip install --no-deps "gigaam @ git+https://github.com/salute-developers/GigaAM.git@e9bbf2e773eedd217c6f0d3b89b9728c41332b7d"
+    if errorlevel 1 goto fail
+)
+echo Verifying imports and PyTorch versions...
+"%PY%" -c "import sys, pathlib, importlib.metadata as m; lock=pathlib.Path(sys.argv[1]).read_text().splitlines(); sys.exit('PyTorch versions changed') if any(m.version(p)!=v for p,v in (s.split('==') for s in lock)) else None; import torch, torchvision, torchaudio, gigaam, soundfile, sentencepiece; from pyannote.audio import Pipeline; from audiotsm import wsola; print('OK:',torch.__version__,'CUDA available:',torch.cuda.is_available())" "%LOCK%"
+if errorlevel 1 goto fail
+del /q "%LOCK%"
 echo Installation complete. Restart ComfyUI.
-pause
+if /i not "%~1"=="--no-pause" pause
 exit /b 0
 
-:error
-echo.
+:fail
+if exist "%LOCK%" del /q "%LOCK%"
 echo Installation or import check failed. See the error above.
-pause
+if /i not "%~1"=="--no-pause" pause
 exit /b 1
