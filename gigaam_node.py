@@ -269,10 +269,12 @@ class GigaAM_Transcription:
     Узел для транскрипции аудио с использованием моделей GigaAM и диаризации Pyannote.
 
     Настройки:
-    - для скачивания моделей зарегистрируйтесь на huggingface и создайте hf token для чтения.
-    - model_name: Выбор модели GigaAM. Рекомендуется v3_e2e_rnnt.
+    - language: языковая подсказка для Multilingual v2. Например, ru-en.
+    - text_format: e2e с пунктуацией или raw для новых моделей.
+    - vad_mode: нарезка по тишине или GigaAM VAD при включённом longform.
+    - model_name: Выбор модели GigaAM. По умолчанию v4_rnnt.
     - longform: Включите для аудио более 20 сек или всегда держите включенным. 
-    - hf_token: Токен Hugging Face (нужен только при скачивании модели).
+    - hf_token: Токен Hugging Face (для скачивания модели диаризации).
     - word_timestamps: Вывод временных меток.
     - sentences_per_interval: Вывод по N предложений в строку. Приоритетнее чем words_per_interval.
     - words_per_interval: Вывод по N слов в строку. Если sentences_per_interval=0 и words_per_interval=0 то разбивается по предложениям (по умолчанию).
@@ -291,7 +293,7 @@ class GigaAM_Transcription:
         return {
             "required": {
                 "audio": ("AUDIO",),
-                "model_name": (["v3_e2e_rnnt", "v3_e2e_ctc", "v3_rnnt", "v3_ctc", "v2_rnnt", "v2_ctc", "v1_rnnt", "v1_ctc"], {"default": "v3_e2e_rnnt"}),
+                "model_name": (["v4_rnnt", "v4_ctc", "multilingual_v2_rnnt", "v3_e2e_rnnt", "v3_e2e_ctc", "v3_rnnt", "v3_ctc", "v2_rnnt", "v2_ctc", "v1_rnnt", "v1_ctc"], {"default": "v4_rnnt"}),
                 "longform": ("BOOLEAN", {"default": True, "label_on": "Yes", "label_off": "No"}),
                 "hf_token": ("STRING", {
                     "default": "", 
@@ -307,6 +309,11 @@ class GigaAM_Transcription:
                 "min_speakers": ("INT", {"default": 1, "min": 1, "max": 20, "step": 1}),
                 "max_speakers": ("INT", {"default": 2, "min": 1, "max": 20, "step": 1}),
                 "speaker_format": (["SPEAKER A: SPEAKER B: SPEAKER C:", "[Speaker_1]: [Speaker_2]: [Speaker_3]:"],),
+            },
+            "optional": {
+                "language": ("STRING", {"default": "auto", "tooltip": "Multilingual v2: auto, ru, en, ru-en или другие коды через дефис."}),
+                "text_format": (["e2e", "raw"], {"default": "e2e", "tooltip": "Для v4 и Multilingual v2. Старые модели сохраняют свой формат."}),
+                "vad_mode": (["silence", "gigaam_vad"], {"default": "silence", "tooltip": "Только при longform. GigaAM VAD определяет участки речи."}),
             },
         }
 
@@ -441,7 +448,8 @@ class GigaAM_Transcription:
             
         return f"{speaker_label}: "
 
-    def transcribe_audio(self, audio, model_name, longform, hf_token, word_timestamps, sentences_per_interval, words_per_interval, chunk_tokens, highlight_words, speaker_diarization, min_speakers, max_speakers, speaker_format):
+    def transcribe_audio(self, audio, model_name, longform, hf_token, word_timestamps, sentences_per_interval, words_per_interval, chunk_tokens, highlight_words, speaker_diarization, min_speakers, max_speakers, speaker_format,
+                         language="auto", text_format="e2e", vad_mode="silence"):
         waveform = audio["waveform"]
         sample_rate = audio["sample_rate"]
         
@@ -508,71 +516,51 @@ class GigaAM_Transcription:
         need_word_level = word_timestamps or sentences_per_interval > 0 or words_per_interval > 0 or highlight_words or speaker_diarization
 
         print(f"[GigaAM Node] Загрузка модели транскрипции {model_name}...")
-        model = gigaam.load_model(model_name)
-        print("[GigaAM Node] Начинаю транскрипцию текста...")
-        
+        model = gigaam.load_model(model_name, download_root=TARGET_GIGAAM_DIR)
+        options = {"word_timestamps": need_word_level}
+        embedding = getattr(model, "language_embedding", None)
+        if embedding is not None:
+            tag = language.strip().lower() or "auto"
+            if any(code not in embedding.slots for code in tag.split("-")):
+                raise ValueError(f"Недопустимый язык {tag}. Доступны: {', '.join(embedding.slots)}")
+            options["language"] = tag
+
         final_text = []
-        all_words_flat = [] 
+        all_words_flat = []
         sentences_longform = []
-        
-        if longform:
-            segments_indices = self.split_audio_by_silence(waveform, sample_rate)
-            
-            for start_idx, end_idx in segments_indices:
-                chunk_waveform = waveform[:, start_idx:end_idx]
-                
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                    tmp_path = tmp.name
-                
-                try:
-                    audio_data = chunk_waveform.cpu().numpy().T
-                    sf.write(tmp_path, audio_data, sample_rate)
-                    
+        use_vad = longform and vad_mode == "gigaam_vad"
+        ranges = (self.split_audio_by_silence(waveform, sample_rate)
+                  if longform and not use_vad else [(0, waveform.shape[-1])])
+
+        with tempfile.TemporaryDirectory(prefix="gigaam_") as temp_dir:
+            tmp_path = os.path.join(temp_dir, "audio.wav")
+            for start_idx, end_idx in ranges:
+                chunk = waveform[..., start_idx:end_idx]
+                sf.write(tmp_path, chunk.cpu().numpy().T, sample_rate)
+                if use_vad:
+                    result = model.transcribe_longform(tmp_path, **options)
+                else:
+                    result = model.transcribe(tmp_path, **options)
+                raw_output = isinstance(result, dict) and text_format == "raw"
+                if isinstance(result, dict):
+                    result = result[text_format]
+
+                # Native VAD already returns absolute word times. Only manual cuts need an offset.
+                offset = start_idx / sample_rate
+                for segment in (result.segments if use_vad else [result]):
                     if need_word_level:
-                        result = model.transcribe(tmp_path, word_timestamps=True)
-                        chunk_start_time = start_idx / sample_rate
-                        chunk_words = []
-                        for w in result.words:
-                            chunk_words.append({
-                                'start': w.start + chunk_start_time,
-                                'end': w.end + chunk_start_time,
-                                'text': w.text
-                            })
-                        
-                        all_words_flat.extend(chunk_words)
-                        if highlight_words and chunk_words:
-                            sentences_longform.append(chunk_words)
+                        words = [{"start": w.start + offset, "end": w.end + offset, "text": w.text}
+                                 for w in (segment.words or [])]
+                        # Raw text lacks punctuation. Keep speech boundaries for subtitles.
+                        if raw_output and words:
+                            words[-1]["segment_end"] = True
+                        all_words_flat.extend(words)
+                        if highlight_words and words:
+                            sentences_longform.append(words)
                     else:
-                        result = model.transcribe(tmp_path)
-                        text = result if isinstance(result, str) else result.text
+                        text = segment if isinstance(segment, str) else segment.text
                         if text and text.strip():
                             final_text.append(text)
-                except Exception as e:
-                     print(f"[GigaAM Node] Ошибка транскрипции чанка: {e}")
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-        else:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp_path = tmp.name
-            try:
-                audio_data = waveform.cpu().numpy().T
-                sf.write(tmp_path, audio_data, sample_rate)
-                
-                if need_word_level:
-                    result = model.transcribe(tmp_path, word_timestamps=True)
-                    chunk_words = [{'start': w.start, 'end': w.end, 'text': w.text} for w in result.words]
-                    all_words_flat.extend(chunk_words)
-                    if highlight_words and chunk_words:
-                        sentences_longform.append(chunk_words)
-                else:
-                    result = model.transcribe(tmp_path)
-                    text = result if isinstance(result, str) else result.text
-                    if text and text.strip():
-                        final_text.append(text)
-            finally:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
 
         # --- ПОСТОБРАБОТКА И ФОРМАТИРОВАНИЕ ---
         output_text = ""
@@ -624,7 +612,7 @@ class GigaAM_Transcription:
                         current_text = [w['text']]
                         current_start = w['start']
                         current_end = w['end']
-                        sentence_count = 1 if w['text'].strip().endswith(('.', '!', '?')) else 0
+                        sentence_count = 1 if (w.get("segment_end") or w['text'].strip().endswith(('.', '!', '?'))) else 0
                     else:
                         if current_speaker is None:
                             current_speaker = spk_prefix
@@ -633,7 +621,7 @@ class GigaAM_Transcription:
                         current_text.append(w['text'])
                         current_end = w['end']
                         
-                        if w['text'].strip().endswith(('.', '!', '?')):
+                        if (w.get("segment_end") or w['text'].strip().endswith(('.', '!', '?'))):
                             sentence_count += 1
                             
                         if sentence_count >= sentences_per_interval:
@@ -677,17 +665,16 @@ class GigaAM_Transcription:
                 current_start = None
                 current_end = None
 
-                for w in all_words_flat:
+                for i, w in enumerate(all_words_flat):
                     mid_time = (w['start'] + w['end']) / 2.0
                     spk_prefix = ""
                     if speaker_diarization:
                         spk = self.get_speaker_for_time(diarization, mid_time)
                         spk_prefix = self.format_speaker(spk, speaker_format)
                     
-                    is_sentence_end = False
-                    if current_text:
-                        if current_text[-1].strip().endswith(('.', '!', '?')):
-                            is_sentence_end = True
+                    is_sentence_end = current_text and (
+                        all_words_flat[i - 1].get("segment_end") or current_text[-1].strip().endswith(('.', '!', '?'))
+                    )
                     
                     should_break = (spk_prefix != current_speaker) or is_sentence_end
                     
@@ -723,9 +710,8 @@ class GigaAM_Transcription:
                         final_text.append(f"{current_speaker}{text_str}")
 
         # === ПРИМЕНЕНИЕ CHUNK_TOKENS И СБОРКА ИТОГОВОГО ТЕКСТА ===
-        output_text = "\n".join(final_text).strip()
-        
         if not highlight_words:
+            output_text = "\n".join(final_text).strip()
             if chunk_tokens > 0 and output_text:
                 # Разбиваем текст на предложения (разделители: точки, вопросительные и восклицательные знаки)
                 # re.split оставит разделители в массиве, чтобы мы могли собрать предложения обратно

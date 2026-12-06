@@ -18,9 +18,9 @@ echo Installing runtime dependencies with PyTorch versions locked...
 "%PY%" -m pip install --constraint "%LOCK%" "hydra-core==1.3.*" "omegaconf==2.3.*" "numpy==2.*" soundfile sentencepiece tqdm audiotsm onnx onnxruntime "pyannote.audio>=4,<5"
 if errorlevel 1 goto fail
 rem Keep ComfyUI's shared ONNX packages. GigaAM pins older export dependencies.
-"%PY%" -c "from importlib.metadata import version; print('GigaAM',version('gigaam'))" 2>nul
+"%PY%" -c "from gigaam import GigaAMVAD; from gigaam.language import LanguageEmbedding; print('GigaAM v4 API OK')" 2>nul
 if errorlevel 1 (
-    "%PY%" -m pip install --no-deps "gigaam @ git+https://github.com/salute-developers/GigaAM.git@e9bbf2e773eedd217c6f0d3b89b9728c41332b7d"
+    "%PY%" -m pip install --force-reinstall --no-deps "gigaam @ git+https://github.com/salute-developers/GigaAM.git@e9bbf2e773eedd217c6f0d3b89b9728c41332b7d"
     if errorlevel 1 goto fail
 )
 echo Verifying imports and PyTorch versions...
